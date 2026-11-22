@@ -39,6 +39,9 @@ const state = {
   judges: [],
   catalog: [],
   submissions: [],
+  submissionPage: 1,
+  submissionPageSize: 50,
+  submissionTotal: 0,
   queue: [],
   results: [],
   myChecks: [],
@@ -271,7 +274,7 @@ function renderCheck() {
 
 function metaText(item) {
   const parts = ['Работа #' + (item.check?.gameName ? item.formId : item.id)];
-  if (item.check?.gameName) parts.push(item.check.gameName, 'Команда ' + item.check.teamId);
+  if (item.check?.gameName) parts.push(item.check.gameName);
   if (item.taskId) parts.push('Задача #' + item.taskId);
   if (item.kind === 'demo') parts.push('тест');
   else if (item.status) parts.push(STATUS_LABEL[item.status] || item.status);
@@ -391,8 +394,7 @@ async function completeOnServer(item, isCorrect) {
   await api(`/checks/${check.id}/complete`, 'POST', {
     judgeId: state.judgeId,
     isCorrect,
-    pointsAwarded: isCorrect ? 1 : 0,
-    comment: '',
+    comment: '', // Баллы рассчитывает backend по сохранённой стоимости задачи.
   });
   check.status = 'Completed';
   item.status = 'Completed';
@@ -599,11 +601,13 @@ function updateDemoInfo() {
    УЧАСТНИК
    ===================================================================== */
 
-async function loadParticipant() {
+async function loadParticipant(page = state.submissionPage) {
   showView('participant');
   try {
-    state.submissions = await api('/submissions');
-    state.catalog = [];
+    const result = await api(`/submissions?page=${page}&pageSize=${state.submissionPageSize}`);
+    state.submissions = result.items;
+    state.submissionPage = result.page;
+    state.submissionTotal = result.totalCount;
     state.catalog = await api('/catalog/forms');
   } catch (error) {
     toast('Сервер недоступен: ' + error.message, true);
@@ -630,11 +634,15 @@ function describeCatalog() {
 
 function renderSubmissions() {
   const list = state.submissions;
-  $('#subCount').textContent = list.length ? `всего: ${list.length}` : '';
-  const shown = list.slice(0, 50);
-  $('#subList').innerHTML = shown.length
-    ? shown.map(submissionItem).join('')
+  const pageCount = Math.max(1, Math.ceil(state.submissionTotal / state.submissionPageSize));
+  $('#subCount').textContent = state.submissionTotal ? `всего: ${state.submissionTotal}` : '';
+  $('#subList').innerHTML = list.length
+    ? list.map(submissionItem).join('')
     : '<p class="muted">Решений пока нет.</p>';
+  $('#subPagination').hidden = state.submissionTotal <= state.submissionPageSize;
+  $('#subPrev').disabled = state.submissionPage <= 1;
+  $('#subNext').disabled = state.submissionPage >= pageCount;
+  $('#subPageInfo').textContent = `Страница ${state.submissionPage} из ${pageCount}`;
 }
 
 function submissionItem(sub) {
@@ -671,9 +679,12 @@ function openPhotoDialog(id) {
 }
 
 function openValidateDialog(id) {
+  const sub = state.submissions.find((s) => s.id === id);
   const form = $('#validateForm');
   form.reset();
   form.elements.submissionId.value = id;
+  // Подтверждается ровно та версия файла, которую вернул сервер в списке решений.
+  form.elements.photoVersion.value = sub?.photoPath || '';
   const preview = state.previews[id];
   $('#validatePreview').innerHTML = preview
     ? `<img class="thumb" src="${esc(preview)}" alt="Фотография решения">`
@@ -712,7 +723,8 @@ function renderOrganizer() {
   $('#judgeList').innerHTML = state.judges.length
     ? state.judges.map((j) => `<div class="item">
         <div class="item-head"><span class="item-title">#${j.id} · ${esc(j.name)}</span>
-        <span class="badge">${j.role === 'SeniorJudge' ? 'старшее жюри' : 'жюри'}${j.isAvailable ? '' : ' · недоступен'}</span></div>
+        <span class="badge">${j.role === 'SeniorJudge' ? 'старшее жюри' : 'жюри'}${j.isAvailable ? ' · доступен' : ' · недоступен'}</span></div>
+        <div class="item-actions"><button class="btn ghost small" data-judge="availability" data-id="${j.id}" data-available="${!j.isAvailable}">${j.isAvailable ? 'Сделать недоступным' : 'Сделать доступным'}</button></div>
       </div>`).join('')
     : '<p class="muted">Членов жюри пока нет.</p>';
 
@@ -787,6 +799,8 @@ $('#demoClearBtn').addEventListener('click', clearDemo);
 $('#demoResetBtn').addEventListener('click', resetProgress);
 
 $('#submitForm').elements.catalog.addEventListener('change', describeCatalog);
+$('#subPrev').addEventListener('click', () => loadParticipant(state.submissionPage - 1));
+$('#subNext').addEventListener('click', () => loadParticipant(state.submissionPage + 1));
 $('#submitForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
@@ -801,7 +815,7 @@ $('#submitForm').addEventListener('submit', async (event) => {
       answer: form.elements.answer.value,
     });
     form.reset();
-    await loadParticipant();
+    await loadParticipant(1);
     toast('Решение отправлено. Теперь загрузите фотографию.');
   } catch (error) { toast(error.message, true); }
 });
@@ -847,6 +861,7 @@ $('#validateForm').addEventListener('submit', async (event) => {
   const id = Number(form.elements.submissionId.value);
   try {
     await api(`/submissions/${id}/validate-photo`, 'POST', {
+      photoVersion: form.elements.photoVersion.value,
       isPhotoReadable: form.elements.readable.checked,
       isAnswerVisible: form.elements.visible.checked,
     });
@@ -899,6 +914,22 @@ document.addEventListener('click', async (event) => {
     if (subButton.dataset.sub === 'photo') openPhotoDialog(id);
     if (subButton.dataset.sub === 'validate') openValidateDialog(id);
     if (subButton.dataset.sub === 'resubmit') openResubmitDialog(id);
+    return;
+  }
+
+  const judgeButton = event.target.closest('[data-judge]');
+  if (judgeButton) {
+    judgeButton.disabled = true;
+    try {
+      await api(`/judges/${Number(judgeButton.dataset.id)}/availability`, 'PUT', {
+        isAvailable: judgeButton.dataset.available === 'true',
+      });
+      await loadOrganizer();
+      toast('Доступность обновлена; незавершённая работа освобождена для переназначения.');
+    } catch (error) {
+      toast(error.message, true);
+      judgeButton.disabled = false;
+    }
     return;
   }
 

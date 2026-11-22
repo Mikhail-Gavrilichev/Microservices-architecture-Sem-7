@@ -14,6 +14,8 @@ public class Submission
     public int GameId { get; set; }
     public int FormId { get; set; }
     public int TaskId { get; set; }
+    public int TaskPoints { get; set; } = 1;
+    public bool TaskPointsCaptured { get; set; }
     public string Answer { get; set; } = "";
     public string? PhotoPath { get; set; }
     public int? PhotoFormId { get; set; }

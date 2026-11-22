@@ -17,6 +17,9 @@ public class WorkflowService(AppDbContext db)
     private static BusinessException Conflict(string message) => new(409, message);
     private static BusinessException Missing(string what) => new(404, $"{what} не найден(а).");
 
+    private Task<GameTask?> LockTask(int id) =>
+        db.Tasks.FromSqlInterpolated($"SELECT * FROM \"Tasks\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync();
+
     public async Task<Game> CreateGame(CreateGameRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Name)) throw Bad("Название игры обязательно.");
@@ -94,11 +97,13 @@ public class WorkflowService(AppDbContext db)
 
     public async Task<GameTask> UnpublishTask(int id)
     {
-        var task = await db.Tasks.FindAsync(id) ?? throw Missing("Задача");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var task = await LockTask(id) ?? throw Missing("Задача");
         if (task.Status != TaskStatus.Published) throw Conflict("Задача уже в черновике.");
         if (await db.Forms.AnyAsync(x => x.TaskId == id)) throw Conflict("Задача назначена форме; снять с публикации нельзя.");
         task.Status = TaskStatus.Draft;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return task;
     }
 
@@ -123,8 +128,9 @@ public class WorkflowService(AppDbContext db)
 
     public async Task<Form> CreateForm(CreateFormRequest request)
     {
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var task = await LockTask(request.TaskId) ?? throw Missing("Задача");
         var set = await db.FormSets.FindAsync(request.FormSetId) ?? throw Missing("Набор форм");
-        var task = await db.Tasks.FindAsync(request.TaskId) ?? throw Missing("Задача");
         if (set.Status != FormSetStatus.Created) throw Conflict("Добавлять формы можно только в новый набор.");
         if (task.GameId != set.GameId) throw Bad("Задача должна принадлежать той же игре, что и набор.");
         if (task.Status != TaskStatus.Published) throw Conflict("Нельзя назначить неопубликованную задачу.");
@@ -133,6 +139,7 @@ public class WorkflowService(AppDbContext db)
         var form = new Form { FormSetId = set.Id, TaskId = task.Id };
         db.Forms.Add(form);
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return form;
     }
 

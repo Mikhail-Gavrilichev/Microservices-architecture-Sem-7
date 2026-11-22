@@ -21,6 +21,8 @@ public class AppDbContextModelSnapshot : ModelSnapshot
             b.Property<int>("GameId").HasColumnType("integer");
             b.Property<int>("FormId").HasColumnType("integer");
             b.Property<int>("TaskId").HasColumnType("integer");
+            b.Property<int>("TaskPoints").HasColumnType("integer");
+            b.Property<bool>("TaskPointsCaptured").HasColumnType("boolean");
             b.Property<string>("Answer").IsRequired().HasColumnType("text");
             b.Property<string>("PhotoPath").HasColumnType("text");
             b.Property<int?>("PhotoFormId").HasColumnType("integer");

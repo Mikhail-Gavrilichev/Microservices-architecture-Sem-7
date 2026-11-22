@@ -18,10 +18,26 @@ public class SubmissionsController(AppDbContext db, CheckingWorkflow workflow) :
     }
 
     [HttpGet]
-    public async Task<IActionResult> List()
+    public async Task<IActionResult> List([FromQuery] int? page, [FromQuery] int? pageSize)
     {
-        var list = await db.Submissions.AsNoTracking().OrderByDescending(s => s.Id).ToListAsync();
-        return Ok(list.Select(CheckingWorkflow.SubmissionView));
+        var query = db.Submissions.AsNoTracking().OrderByDescending(s => s.Id);
+        if (!page.HasValue && !pageSize.HasValue)
+        {
+            var list = await query.ToListAsync();
+            return Ok(list.Select(CheckingWorkflow.SubmissionView));
+        }
+
+        var currentPage = Math.Max(1, page ?? 1);
+        var currentPageSize = Math.Clamp(pageSize ?? 50, 1, 100);
+        var totalCount = await db.Submissions.CountAsync();
+        var items = await query.Skip((currentPage - 1) * currentPageSize).Take(currentPageSize).ToListAsync();
+        return Ok(new
+        {
+            Items = items.Select(CheckingWorkflow.SubmissionView),
+            Page = currentPage,
+            PageSize = currentPageSize,
+            TotalCount = totalCount
+        });
     }
 
     [HttpGet("{id:int}")]

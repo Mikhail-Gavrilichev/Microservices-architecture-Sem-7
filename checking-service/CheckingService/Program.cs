@@ -24,15 +24,19 @@ app.Use(async (context, next) =>
         context.Response.StatusCode = ex.Code;
         await context.Response.WriteAsJsonAsync(new { error = ex.Message });
     }
-    catch (DbUpdateException)
+    catch (PostgresException ex) when (ex.SqlState is "40001" or "23505" or "40P01")
     {
         context.Response.StatusCode = 409;
-        await context.Response.WriteAsJsonAsync(new { error = "Конфликт записи: проверка уже существует или жюри занято. Обновите данные." });
+        await context.Response.WriteAsJsonAsync(new { error = "Конфликт PostgreSQL при параллельном изменении данных. Обновите страницу и повторите операцию." });
     }
-    catch (PostgresException ex) when (ex.SqlState is "40001" or "23505")
+    catch (DbUpdateException ex)
     {
         context.Response.StatusCode = 409;
-        await context.Response.WriteAsJsonAsync(new { error = "Данные изменились одновременно с запросом. Обновите страницу и повторите операцию." });
+        var inner = ex.GetBaseException() as PostgresException;
+        var message = inner?.SqlState is "40001" or "23505" or "40P01"
+            ? "Конфликт PostgreSQL при параллельном изменении данных. Обновите страницу и повторите операцию."
+            : "Конфликт записи: проверка уже существует или жюри занято. Обновите данные.";
+        await context.Response.WriteAsJsonAsync(new { error = message });
     }
 });
 app.UseSwagger();
