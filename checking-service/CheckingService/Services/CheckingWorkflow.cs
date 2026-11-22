@@ -2,8 +2,6 @@ using System.Data;
 using CheckingService.Data;
 using CheckingService.Models;
 using Microsoft.EntityFrameworkCore;
-using Npgsql;
-using SkiaSharp;
 
 namespace CheckingService.Services;
 
@@ -12,20 +10,13 @@ public class BusinessException(int code, string message) : Exception(message)
     public int Code { get; } = code;
 }
 
-public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, HttpClient forms)
+// Бизнес-логика проверки работ. Файлы, HTTP к сервису форм и очередь жюри вынесены
+// в IPhotoStorage, IGameFormsClient и ICheckDispatcher.
+public class CheckingWorkflow(AppDbContext db, IPhotoStorage photos, IGameFormsClient forms, ICheckDispatcher dispatcher)
 {
     private static BusinessException Bad(string message) => new(400, message);
     private static BusinessException Missing(string name) => new(404, $"{name} не найден(а).");
     private static BusinessException Conflict(string message) => new(409, message);
-    private string PhotoDirectory => Path.Combine(environment.ContentRootPath, "photos");
-    private static bool ValidImage(byte[] bytes, string extension)
-    {
-        using var codec = SKCodec.Create(new MemoryStream(bytes));
-        if (codec == null || codec.EncodedFormat != (extension == ".png" ? SKEncodedImageFormat.Png : SKEncodedImageFormat.Jpeg))
-            return false;
-        using var bitmap = SKBitmap.Decode(bytes);
-        return bitmap != null && bitmap.Width > 0 && bitmap.Height > 0;
-    }
 
     public static object SubmissionView(Submission s) => new
     {
@@ -42,25 +33,11 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
         PhotoUrl = c.Submission.PhotoPath == null ? null : $"/api/checks/{c.Id}/photo"
     };
 
-    public record IssuedForm(int FormId, int GameId, string GameName, string TeamId, int TaskId, string Condition);
-    private record TaskReference(string CorrectAnswer, string Condition, int Points);
-
-    private async Task<T> ReadFormsApi<T>(string path) where T : class
-    {
-        try
-        {
-            return await forms.GetFromJsonAsync<T>(path) ?? throw new BusinessException(502, "Пустой ответ сервиса форм.");
-        }
-        catch (Exception ex) when (ex is HttpRequestException or TaskCanceledException or System.Text.Json.JsonException)
-        { throw new BusinessException(502, "Не удалось получить данные из сервиса форм."); }
-    }
-
-    public Task<IssuedForm[]> IssuedForms(int? id = null) =>
-        ReadFormsApi<IssuedForm[]>(id.HasValue ? $"/api/forms/issued?formId={id}" : "/api/forms/issued");
+    public Task<IssuedForm[]> IssuedForms(int? id = null) => forms.IssuedForms(id);
 
     public async Task<int> TaskPointsForTask(int taskId)
     {
-        var task = await ReadFormsApi<TaskReference>($"/api/tasks/{taskId}");
+        var task = await forms.GetTask(taskId);
         if (task.Points is < 1 or > 10000)
             throw new BusinessException(502, "Сервис форм вернул некорректную стоимость задачи.");
         return task.Points;
@@ -75,7 +52,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             throw Bad("Форма не выдана указанной команде, игре или задаче.");
         if (await db.Submissions.AnyAsync(s => s.FormId == input.FormId && s.GameName != null))
             throw Conflict("Решение по этой форме уже создано. Используйте существующее решение.");
-        var task = await ReadFormsApi<TaskReference>($"/api/tasks/{form.TaskId}");
+        var task = await forms.GetTask(form.TaskId);
         if (task.Points is < 1 or > 10000)
             throw new BusinessException(502, "Сервис форм вернул некорректную стоимость задачи.");
         var submission = new Submission
@@ -89,17 +66,13 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
         return submission;
     }
 
-    private Task<Submission?> LockSubmission(int id) =>
-        db.Submissions.FromSqlInterpolated($"SELECT * FROM \"Submissions\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync();
-
     public async Task<Submission> UploadPhoto(int id, UploadPhotoRequest input)
     {
         Submission submission;
         string? previous;
-        string newPath;
         await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted))
         {
-            submission = await LockSubmission(id) ?? throw Missing("Решение");
+            submission = await db.LockSubmission(id) ?? throw Missing("Решение");
             if (submission.Status is not (SubmissionStatus.Created or SubmissionStatus.PhotoInvalid or SubmissionStatus.PhotoAttached))
                 throw Conflict("Фотографию можно заменить только до принятия решения на проверку.");
             if (input.PhotoFormId != submission.FormId)
@@ -133,7 +106,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             var bytes = buffer.ToArray();
             try
             {
-                if (!ValidImage(bytes, extension))
+                if (!photos.IsValid(bytes, extension))
                     throw Bad("Файл повреждён или его формат не совпадает с расширением JPEG/PNG.");
             }
             catch (BusinessException)
@@ -151,14 +124,11 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
                 throw Bad("Фотографию не удалось открыть как изображение JPEG/PNG.");
             }
 
-            Directory.CreateDirectory(PhotoDirectory);
-            var filename = $"{Guid.NewGuid():N}{extension}";
-            newPath = Path.Combine(PhotoDirectory, filename);
             previous = submission.PhotoPath;
+            var filename = photos.Save(bytes, extension); // GUID-файл одновременно служит идентификатором версии фото.
             try
             {
-                await File.WriteAllBytesAsync(newPath, bytes);
-                submission.PhotoPath = filename; // GUID-файл одновременно служит идентификатором версии фото.
+                submission.PhotoPath = filename;
                 submission.PhotoFormId = input.PhotoFormId;
                 submission.Status = SubmissionStatus.PhotoAttached;
                 await db.SaveChangesAsync();
@@ -166,14 +136,11 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             }
             catch
             {
-                try { if (File.Exists(newPath)) File.Delete(newPath); } catch { /* не скрываем исходную ошибку */ }
+                photos.TryDelete(filename); // не скрываем исходную ошибку
                 throw;
             }
         }
-        if (previous != null && previous != submission.PhotoPath)
-        {
-            try { File.Delete(Path.Combine(PhotoDirectory, previous)); } catch { /* новый файл уже сохранён */ }
-        }
+        if (previous != null && previous != submission.PhotoPath) photos.TryDelete(previous);
         return submission;
     }
 
@@ -182,14 +149,14 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
         Submission submission;
         await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted))
         {
-            submission = await LockSubmission(id) ?? throw Missing("Решение");
+            submission = await db.LockSubmission(id) ?? throw Missing("Решение");
             if (submission.Status != SubmissionStatus.PhotoAttached) throw Conflict("Сначала прикрепите фотографию.");
             if (string.IsNullOrWhiteSpace(input.PhotoVersion)
                 || !string.Equals(input.PhotoVersion, submission.PhotoPath, StringComparison.Ordinal))
                 throw Conflict("Фото уже изменилось. Обновите список и подтвердите актуальную версию.");
 
-            var path = submission.PhotoPath == null ? null : Path.Combine(PhotoDirectory, submission.PhotoPath);
-            var fileExists = path != null && File.Exists(path);
+            var path = photos.ExistingPath(submission.PhotoPath);
+            var fileExists = path != null;
             var matchesForm = submission.PhotoFormId == submission.FormId;
             if (!fileExists || !matchesForm || string.IsNullOrWhiteSpace(submission.Answer)
                 || input.IsPhotoReadable != true || input.IsAnswerVisible != true)
@@ -201,7 +168,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             }
             // Проверяем именно версию PhotoPath, зафиксированную блокировкой строки.
             bool valid;
-            try { valid = ValidImage(await File.ReadAllBytesAsync(path!), Path.GetExtension(path!).ToLowerInvariant()); }
+            try { valid = photos.IsValid(photos.Read(submission.PhotoPath!), Path.GetExtension(submission.PhotoPath!).ToLowerInvariant()); }
             catch (Exception ex) when (ex is not OutOfMemoryException) { valid = false; }
             if (!valid)
             {
@@ -215,7 +182,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        await Dispatch();
+        await dispatcher.Dispatch();
         return submission;
     }
 
@@ -225,7 +192,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
         string? previous;
         await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted))
         {
-            submission = await LockSubmission(id) ?? throw Missing("Решение");
+            submission = await db.LockSubmission(id) ?? throw Missing("Решение");
             if (submission.Status != SubmissionStatus.PhotoInvalid) throw Conflict("Повторная отправка возможна только после отклонения фото.");
             if (string.IsNullOrWhiteSpace(input.Answer)) throw Bad("Ответ не может быть пустым.");
             previous = submission.PhotoPath;
@@ -233,10 +200,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        if (previous != null)
-        {
-            try { File.Delete(Path.Combine(PhotoDirectory, previous)); } catch { /* устаревший файл можно удалить позднее */ }
-        }
+        if (previous != null) photos.TryDelete(previous);
         return submission;
     }
 
@@ -255,7 +219,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        await Dispatch();
+        await dispatcher.Dispatch();
         return check;
     }
 
@@ -271,95 +235,13 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        await Dispatch();
+        await dispatcher.Dispatch();
         return judge;
     }
 
-    private async Task Dispatch()
-    {
-        // Конкурирующие диспетчеры пересчитывают очередь после кратких уникальных/serialization conflicts.
-        for (var attempt = 0; ; attempt++)
-        {
-            try
-            {
-                await DispatchOnce();
-                return;
-            }
-            catch (Exception ex) when (attempt < 4 && IsRetryableDatabaseConflict(ex))
-            {
-                await Task.Delay(20 * (attempt + 1));
-            }
-        }
-    }
-
-    private async Task DispatchOnce()
-    {
-        await using var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
-        var judges = await db.Judges.AsNoTracking().Where(j => j.IsAvailable).OrderBy(j => j.Id)
-            .Select(j => new { j.Id, j.Role }).ToListAsync();
-        var busy = (await db.CheckRequests.AsNoTracking().Where(c => c.JudgeId != null &&
-            (c.Status == CheckStatus.Assigned || c.Status == CheckStatus.Accepted || c.Status == CheckStatus.Escalated))
-            .Select(c => c.JudgeId!.Value).ToListAsync()).ToHashSet();
-        var waiting = await db.CheckRequests.AsNoTracking().Where(c => c.Status == CheckStatus.Queued ||
-            (c.Status == CheckStatus.Escalated && c.JudgeId == null))
-            .OrderBy(c => c.Status == CheckStatus.Escalated ? 0 : 1).ThenBy(c => c.CreatedAt).ThenBy(c => c.Id)
-            .Select(c => new { c.Id, c.Status }).ToListAsync();
-
-        foreach (var work in waiting)
-        {
-            var role = work.Status == CheckStatus.Escalated ? JudgeRole.SeniorJudge : JudgeRole.Judge;
-            foreach (var candidate in judges.Where(j => j.Role == role && !busy.Contains(j.Id)))
-            {
-                // Синхронизируем назначение и изменение доступности через короткую блокировку выбранного судьи.
-                var judge = await LockJudge(candidate.Id);
-                if (judge == null || !judge.IsAvailable || judge.Role != role)
-                {
-                    busy.Add(candidate.Id);
-                    continue;
-                }
-                if (await db.CheckRequests.AsNoTracking().AnyAsync(c => c.JudgeId == judge.Id &&
-                    (c.Status == CheckStatus.Assigned || c.Status == CheckStatus.Accepted || c.Status == CheckStatus.Escalated)))
-                {
-                    busy.Add(judge.Id);
-                    continue;
-                }
-
-                var assignedAt = DateTime.UtcNow;
-                var affected = await db.CheckRequests.Where(c => c.Id == work.Id &&
-                    ((work.Status == CheckStatus.Queued && c.Status == CheckStatus.Queued && c.JudgeId == null)
-                     || (work.Status == CheckStatus.Escalated && c.Status == CheckStatus.Escalated && c.JudgeId == null)))
-                    .ExecuteUpdateAsync(setters => setters
-                        .SetProperty(c => c.JudgeId, judge.Id)
-                        .SetProperty(c => c.AssignedAt, assignedAt)
-                        .SetProperty(c => c.Status, c => c.Status == CheckStatus.Queued ? CheckStatus.Assigned : c.Status));
-                if (affected == 1)
-                {
-                    busy.Add(judge.Id);
-                    break;
-                }
-            }
-        }
-        await tx.CommitAsync();
-    }
-
-    private static bool IsRetryableDatabaseConflict(Exception exception)
-    {
-        for (var current = exception; current != null; current = current.InnerException!)
-        {
-            if (current is PostgresException postgres && postgres.SqlState is "40001" or "23505" or "40P01")
-                return true;
-            if (current.InnerException == null) break;
-        }
-        return false;
-    }
-
-    private Task<Judge?> LockJudge(int id) =>
-        db.Judges.FromSqlInterpolated($"SELECT * FROM \"Judges\" WHERE \"Id\" = {id} FOR UPDATE")
-            .AsNoTracking().SingleOrDefaultAsync();
-
     private async Task<Judge> AvailableJudge(int id, bool seniorOnly)
     {
-        var judge = await LockJudge(id) ?? throw Missing("Член жюри");
+        var judge = await db.LockJudge(id) ?? throw Missing("Член жюри");
         if (!judge.IsAvailable) throw Conflict("Член жюри недоступен.");
         if (!seniorOnly && judge.Role != JudgeRole.Judge) throw Conflict("Первичная проверка назначается только обычному жюри.");
         if (seniorOnly && judge.Role != JudgeRole.SeniorJudge) throw Conflict("Переданную работу может принять только старший член жюри.");
@@ -374,7 +256,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
         Judge judge;
         await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted))
         {
-            _ = await LockJudge(id) ?? throw Missing("Член жюри");
+            _ = await db.LockJudge(id) ?? throw Missing("Член жюри");
             judge = await db.Judges.FindAsync(id) ?? throw Missing("Член жюри");
             judge.IsAvailable = isAvailable;
             if (!isAvailable)
@@ -392,7 +274,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        await Dispatch();
+        await dispatcher.Dispatch();
         return judge;
     }
 
@@ -411,7 +293,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
 
     private async Task<CheckRequest> Owned(int id, int judgeId)
     {
-        var judge = await LockJudge(judgeId) ?? throw Missing("Член жюри");
+        var judge = await db.LockJudge(judgeId) ?? throw Missing("Член жюри");
         if (!judge.IsAvailable) throw Conflict("Член жюри недоступен.");
         var check = await db.CheckRequests.FindAsync(id) ?? throw Missing("Запрос на проверку");
         if (check.JudgeId != judgeId) throw Conflict("Работа назначена другому члену жюри.");
@@ -443,7 +325,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        await Dispatch();
+        await dispatcher.Dispatch();
         return check;
     }
 
@@ -464,7 +346,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             }
             await tx.CommitAsync();
         }
-        if (shouldDispatch) await Dispatch();
+        if (shouldDispatch) await dispatcher.Dispatch();
         return check;
     }
 
@@ -499,7 +381,7 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
             await db.SaveChangesAsync();
             await tx.CommitAsync();
         }
-        await Dispatch();
+        await dispatcher.Dispatch();
         return result;
     }
 
@@ -507,8 +389,6 @@ public class CheckingWorkflow(AppDbContext db, IWebHostEnvironment environment, 
     {
         var filename = await db.CheckRequests.Where(c => c.Id == id).Select(c => c.Submission.PhotoPath).FirstOrDefaultAsync();
         if (filename == null) throw Missing("Фотография или проверка");
-        var path = Path.Combine(PhotoDirectory, Path.GetFileName(filename));
-        if (!File.Exists(path)) throw Missing("Фотография");
-        return path;
+        return photos.ExistingPath(filename) ?? throw Missing("Фотография");
     }
 }

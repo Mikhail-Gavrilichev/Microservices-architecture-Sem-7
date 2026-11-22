@@ -8,8 +8,11 @@ var builder = WebApplication.CreateBuilder(args);
 var connection = builder.Configuration.GetConnectionString("Default")
     ?? throw new InvalidOperationException("Укажите ConnectionStrings__Default.");
 builder.Services.AddDbContext<AppDbContext>(options => options.UseNpgsql(connection));
-builder.Services.AddHttpClient<CheckingWorkflow>(client => client.BaseAddress =
+builder.Services.AddHttpClient<IGameFormsClient, GameFormsClient>(client => client.BaseAddress =
     new Uri(builder.Configuration["GameFormsUrl"] ?? "http://localhost:8080"));
+builder.Services.AddScoped<IPhotoStorage, PhotoStorage>();
+builder.Services.AddScoped<ICheckDispatcher, CheckDispatcher>();
+builder.Services.AddScoped<CheckingWorkflow>();
 builder.Services.AddControllers().AddJsonOptions(options =>
     options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
 builder.Services.AddEndpointsApiExplorer();

@@ -65,33 +65,40 @@ public class WorkflowService(AppDbContext db)
 
     public async Task<GameTask> EditTask(int id, EditTaskRequest request)
     {
-        var task = await db.Tasks.FindAsync(id) ?? throw Missing("Задача");
+        // Блокировка строки: параллельная публикация не успеет опубликовать задачу между проверкой и записью.
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var task = await LockTask(id) ?? throw Missing("Задача");
         if (task.Status != TaskStatus.Draft) throw Conflict("Для редактирования сначала снимите задачу с публикации.");
         if (string.IsNullOrWhiteSpace(request.Title)) throw Bad("Название задачи обязательно.");
         task.Title = request.Title.Trim();
         task.Condition = request.Condition?.Trim() ?? "";
         task.Points = request.Points;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return task;
     }
 
     public async Task<GameTask> ChangeAnswer(int id, string answer)
     {
-        var task = await db.Tasks.FindAsync(id) ?? throw Missing("Задача");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var task = await LockTask(id) ?? throw Missing("Задача");
         if (task.Status != TaskStatus.Draft) throw Conflict("Для изменения ответа сначала снимите задачу с публикации.");
         task.CorrectAnswer = answer.Trim();
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return task;
     }
 
     public async Task<GameTask> PublishTask(int id)
     {
-        var task = await db.Tasks.FindAsync(id) ?? throw Missing("Задача");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var task = await LockTask(id) ?? throw Missing("Задача");
         if (task.Status != TaskStatus.Draft) throw Conflict("Задача уже опубликована.");
         if (string.IsNullOrWhiteSpace(task.Condition) || string.IsNullOrWhiteSpace(task.CorrectAnswer))
             throw Bad("Для публикации нужны условие и правильный ответ.");
         task.Status = TaskStatus.Published;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return task;
     }
 
