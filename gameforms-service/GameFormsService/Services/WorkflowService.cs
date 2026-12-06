@@ -20,6 +20,11 @@ public class WorkflowService(AppDbContext db)
     private Task<GameTask?> LockTask(int id) =>
         db.Tasks.FromSqlInterpolated($"SELECT * FROM \"Tasks\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync();
 
+    // Общая блокировка строки комплекта: проверка статуса и смена состава/статуса комплекта
+    // (CreateForm, PrepareSet, PrepareForm, PrintForm, PrintSet, IssueSet) выполняются последовательно.
+    private Task<FormSet?> LockFormSet(int id) =>
+        db.FormSets.FromSqlInterpolated($"SELECT * FROM \"FormSets\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync();
+
     public async Task<Game> CreateGame(CreateGameRequest request)
     {
         if (string.IsNullOrWhiteSpace(request.Name)) throw Bad("Название игры обязательно.");
@@ -137,7 +142,7 @@ public class WorkflowService(AppDbContext db)
     {
         await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
         var task = await LockTask(request.TaskId) ?? throw Missing("Задача");
-        var set = await db.FormSets.FindAsync(request.FormSetId) ?? throw Missing("Набор форм");
+        var set = await LockFormSet(request.FormSetId) ?? throw Missing("Набор форм");
         if (set.Status != FormSetStatus.Created) throw Conflict("Добавлять формы можно только в новый набор.");
         if (task.GameId != set.GameId) throw Bad("Задача должна принадлежать той же игре, что и набор.");
         if (task.Status != TaskStatus.Published) throw Conflict("Нельзя назначить неопубликованную задачу.");
@@ -152,41 +157,57 @@ public class WorkflowService(AppDbContext db)
 
     public async Task<Form> PrepareForm(int id)
     {
+        // Сначала узнаём набор формы, затем берём его строку под блокировку: параллельные
+        // переходы (PrepareForm/PrintForm/PrintSet/IssueSet) сериализуются на комплекте, и
+        // форма не может вернуться на более ранний статус.
+        var formSetId = await db.Forms.AsNoTracking().Where(x => x.Id == id).Select(x => (int?)x.FormSetId).FirstOrDefaultAsync()
+            ?? throw Missing("Форма");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var set = await LockFormSet(formSetId) ?? throw Missing("Набор форм");
         var form = await db.Forms.FindAsync(id) ?? throw Missing("Форма");
-        var set = await db.FormSets.FindAsync(form.FormSetId) ?? throw Missing("Набор форм");
         if (form.Status != FormStatus.Created || set.Status != FormSetStatus.Created)
             throw Conflict("Подготовить можно только новую форму в новом наборе.");
         form.Status = FormStatus.Prepared;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return form;
     }
 
     public async Task<Form> PrintForm(int id)
     {
+        var formSetId = await db.Forms.AsNoTracking().Where(x => x.Id == id).Select(x => (int?)x.FormSetId).FirstOrDefaultAsync()
+            ?? throw Missing("Форма");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var set = await LockFormSet(formSetId) ?? throw Missing("Набор форм");
         var form = await db.Forms.FindAsync(id) ?? throw Missing("Форма");
-        var set = await db.FormSets.FindAsync(form.FormSetId) ?? throw Missing("Набор форм");
         if (form.Status != FormStatus.Prepared || set.Status != FormSetStatus.Prepared)
             throw Conflict("Перед печатью подготовьте форму и набор.");
         form.Status = FormStatus.Printed;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return form;
     }
 
     public async Task<FormSet> PrepareSet(int id)
     {
-        var set = await db.FormSets.FindAsync(id) ?? throw Missing("Набор форм");
+        // Формы читаются после блокировки комплекта, поэтому параллельно добавленная форма
+        // либо уже видна и будет подготовлена, либо CreateForm увидит статус Prepared и откажет.
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var set = await LockFormSet(id) ?? throw Missing("Набор форм");
         if (set.Status != FormSetStatus.Created) throw Conflict("Подготовить можно только новый набор.");
         var forms = await db.Forms.Where(x => x.FormSetId == id).ToListAsync();
         if (forms.Count == 0) throw Conflict("Сначала добавьте хотя бы одну форму с задачей.");
         foreach (var form in forms) form.Status = FormStatus.Prepared;
         set.Status = FormSetStatus.Prepared;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return set;
     }
 
     public async Task<FormSet> PrintSet(int id)
     {
-        var set = await db.FormSets.FindAsync(id) ?? throw Missing("Набор форм");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var set = await LockFormSet(id) ?? throw Missing("Набор форм");
         if (set.Status != FormSetStatus.Prepared) throw Conflict("Перед печатью подготовьте набор.");
         var forms = await db.Forms.Where(x => x.FormSetId == id).ToListAsync();
         if (forms.Count == 0 || forms.Any(x => x.Status == FormStatus.Created))
@@ -194,13 +215,17 @@ public class WorkflowService(AppDbContext db)
         foreach (var form in forms) form.Status = FormStatus.Printed;
         set.Status = FormSetStatus.Printed;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return set;
     }
 
     public async Task<FormSet> IssueSet(int id)
     {
-        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.Serializable);
-        var set = await db.FormSets.FindAsync(id) ?? throw Missing("Набор форм");
+        // ReadCommitted + блокировка строки комплекта: параллельная выдача/печать сериализуются
+        // на строке, повторный переход отклоняется проверкой статуса. Serializable здесь давал
+        // 40001 (concurrent update) при конкурентной печати, поэтому оставлен ReadCommitted.
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var set = await LockFormSet(id) ?? throw Missing("Набор форм");
         if (set.Status != FormSetStatus.Printed) throw Conflict("Выдать можно только напечатанный набор; повторная выдача запрещена.");
         var registered = await db.FormSets.CountAsync(x => x.GameId == set.GameId);
         var issued = await db.FormSets.CountAsync(x => x.GameId == set.GameId && x.Status == FormSetStatus.Issued);

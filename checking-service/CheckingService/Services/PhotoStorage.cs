@@ -2,13 +2,16 @@ using SkiaSharp;
 
 namespace CheckingService.Services;
 
+/// <summary>Содержимое сохранённой фотографии и её MIME-тип.</summary>
+public record PhotoFile(byte[] Content, string ContentType);
+
 /// <summary>Хранение и проверка фотографий решений: всё общение с файловой системой.</summary>
 public interface IPhotoStorage
 {
     bool IsValid(byte[] bytes, string extension);
     string Save(byte[] bytes, string extension);
-    byte[] Read(string filename);
-    string? ExistingPath(string? filename);
+    /// <summary>Читает версию фото; null — файла нет. Физический путь наружу не передаётся.</summary>
+    PhotoFile? Open(string? filename);
     void TryDelete(string? filename);
 }
 
@@ -46,9 +49,15 @@ public class PhotoStorage(IWebHostEnvironment environment) : IPhotoStorage
         return filename;
     }
 
-    public byte[] Read(string filename) => File.ReadAllBytes(Path.Combine(PhotoDirectory, Path.GetFileName(filename)));
+    public PhotoFile? Open(string? filename)
+    {
+        var path = ExistingPath(filename);
+        if (path == null) return null;
+        return new PhotoFile(File.ReadAllBytes(path),
+            Path.GetExtension(path).ToLowerInvariant() == ".png" ? "image/png" : "image/jpeg");
+    }
 
-    public string? ExistingPath(string? filename)
+    private string? ExistingPath(string? filename)
     {
         if (string.IsNullOrEmpty(filename)) return null;
         var path = Path.Combine(PhotoDirectory, Path.GetFileName(filename));

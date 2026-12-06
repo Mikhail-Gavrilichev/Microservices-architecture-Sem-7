@@ -53,6 +53,14 @@ public class SubmissionsController(AppDbContext db, CheckingWorkflow workflow) :
     public async Task<IActionResult> Photo(int id, [FromForm] UploadPhotoRequest request)
         => Ok(CheckingWorkflow.SubmissionView(await workflow.UploadPhoto(id, request)));
 
+    // Предпросмотр конкретной версии фото: version — тот же photoPath, что уходит в validate-photo.
+    [HttpGet("{id:int}/photo")]
+    public async Task<IActionResult> PhotoPreview(int id, [FromQuery] string? version)
+    {
+        var photo = await workflow.PhotoForSubmission(id, version);
+        return File(photo.Content, photo.ContentType);
+    }
+
     [HttpPost("{id:int}/validate-photo")]
     public async Task<IActionResult> ValidatePhoto(int id, ValidatePhotoRequest request)
         => Ok(CheckingWorkflow.SubmissionView(await workflow.ValidatePhoto(id, request)));

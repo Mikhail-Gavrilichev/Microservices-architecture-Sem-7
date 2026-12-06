@@ -12,6 +12,7 @@ builder.Services.AddHttpClient<IGameFormsClient, GameFormsClient>(client => clie
     new Uri(builder.Configuration["GameFormsUrl"] ?? "http://localhost:8080"));
 builder.Services.AddScoped<IPhotoStorage, PhotoStorage>();
 builder.Services.AddScoped<ICheckDispatcher, CheckDispatcher>();
+builder.Services.AddHostedService<QueueRecoveryService>(); // возобновление очереди после сбоя/перезапуска
 builder.Services.AddScoped<CheckingWorkflow>();
 builder.Services.AddControllers().AddJsonOptions(options =>
     options.JsonSerializerOptions.Converters.Add(new JsonStringEnumConverter()));
@@ -53,3 +54,6 @@ using (var scope = app.Services.CreateScope())
     await scope.ServiceProvider.GetRequiredService<AppDbContext>().Database.MigrateAsync();
 
 app.Run();
+
+// Точка входа для интеграционных тестов (WebApplicationFactory).
+public partial class Program;

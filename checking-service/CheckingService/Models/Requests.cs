@@ -24,3 +24,5 @@ public record JudgeActionRequest([Range(1, int.MaxValue)] int JudgeId);
 public record CompleteRequest([Range(1, int.MaxValue)] int JudgeId, bool IsCorrect, string? Comment);
 public record SetJudgeAvailabilityRequest(bool IsAvailable);
 public record CreateJudgeRequest([Required, StringLength(150)] string Name, JudgeRole Role, bool IsAvailable = true);
+// Points — историческая стоимость задачи, которую явно указывает организатор (источник восстановления).
+public record RepairLegacyPointsRequest([Range(1, int.MaxValue)] int TaskId, [Range(1, 10000)] int Points);

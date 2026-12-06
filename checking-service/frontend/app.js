@@ -50,7 +50,7 @@ const state = {
   pool: [],             // работы текущей проверки
   idx: 0,
   finished: false,
-  previews: {},         // submissionId -> data URL только что загруженного файла
+  previews: {},         // версия фото (photoPath) -> data URL только что загруженного файла
   pendingPhoto: null,   // data URL выбранного, но ещё не загруженного файла
   serverOk: true,       // доступен ли backend (иначе работают только тестовые работы)
 };
@@ -647,7 +647,7 @@ function renderSubmissions() {
 
 function submissionItem(sub) {
   const status = STATUS_LABEL[sub.status] || sub.status;
-  const preview = state.previews[sub.id];
+  const preview = sub.photoPath ? state.previews[sub.photoPath] : null;
   const actions = [];
   if (['Created', 'PhotoInvalid', 'PhotoAttached'].includes(sub.status)) {
     actions.push(`<button class="btn ghost small" data-sub="photo" data-id="${sub.id}">${sub.status === 'Created' ? 'Загрузить фото' : 'Заменить фото'}</button>`);
@@ -684,11 +684,31 @@ function openValidateDialog(id) {
   form.reset();
   form.elements.submissionId.value = id;
   // Подтверждается ровно та версия файла, которую вернул сервер в списке решений.
-  form.elements.photoVersion.value = sub?.photoPath || '';
-  const preview = state.previews[id];
-  $('#validatePreview').innerHTML = preview
-    ? `<img class="thumb" src="${esc(preview)}" alt="Фотография решения">`
-    : '<div class="photo-empty">Предпросмотр доступен сразу после загрузки фото в этом браузере.</div>';
+  // Предпросмотр загружается с сервера по этой же версии; до его показа подтверждение заблокировано.
+  const version = sub?.photoPath || '';
+  form.elements.photoVersion.value = version;
+  form.dataset.shownVersion = '';
+  const confirmButton = form.querySelector('.btn.primary');
+  confirmButton.disabled = true;
+  const box = $('#validatePreview');
+  if (!version) {
+    box.innerHTML = '<div class="photo-empty">Фото не найдено. Обновите список решений.</div>';
+  } else {
+    const img = document.createElement('img');
+    img.className = 'thumb';
+    img.alt = 'Фотография решения';
+    img.addEventListener('load', () => {
+      if (form.elements.photoVersion.value !== version) return; // диалог уже открыт для другой версии
+      form.dataset.shownVersion = version;
+      confirmButton.disabled = false;
+    });
+    img.addEventListener('error', () => {
+      if (form.elements.photoVersion.value !== version) return;
+      box.innerHTML = '<div class="photo-error">Не удалось показать эту версию фото: возможно, его заменили в другой вкладке. Обновите список решений.</div>';
+    });
+    img.src = `/api/submissions/${id}/photo?version=${encodeURIComponent(version)}`;
+    box.replaceChildren(img);
+  }
   $('#validateDialog').showModal();
 }
 
@@ -843,8 +863,8 @@ $('#photoForm').addEventListener('submit', async (event) => {
   data.append('file', file);
   data.append('photoFormId', form.elements.photoFormId.value);
   try {
-    await api(`/submissions/${id}/photo`, 'POST', data);
-    if (state.pendingPhoto) state.previews[id] = state.pendingPhoto;
+    const updated = await api(`/submissions/${id}/photo`, 'POST', data);
+    if (state.pendingPhoto && updated?.photoPath) state.previews[updated.photoPath] = state.pendingPhoto;
     $('#photoDialog').close();
     await loadParticipant();
     toast('Фото загружено. Подтвердите читаемость.');
@@ -859,6 +879,10 @@ $('#validateForm').addEventListener('submit', async (event) => {
   event.preventDefault();
   const form = event.currentTarget;
   const id = Number(form.elements.submissionId.value);
+  if (!form.elements.photoVersion.value || form.dataset.shownVersion !== form.elements.photoVersion.value) {
+    toast('Дождитесь показа фото: подтвердить можно только ту версию, которая видна в предпросмотре.', true);
+    return;
+  }
   try {
     await api(`/submissions/${id}/validate-photo`, 'POST', {
       photoVersion: form.elements.photoVersion.value,
@@ -881,7 +905,6 @@ $('#resubmitForm').addEventListener('submit', async (event) => {
   const id = Number(form.elements.submissionId.value);
   try {
     await api(`/submissions/${id}/resubmit`, 'POST', { answer: form.elements.answer.value });
-    delete state.previews[id];
     $('#resubmitDialog').close();
     await loadParticipant();
     toast('Ответ обновлён. Загрузите новое фото.');

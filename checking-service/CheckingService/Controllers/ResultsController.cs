@@ -16,41 +16,25 @@ public class ResultsController(AppDbContext db, CheckingWorkflow workflow) : Con
         x.PointsAwarded, x.Comment, x.CreatedAt
     };
 
-    private async Task RepairLegacyPoints(List<CheckResult> results)
-    {
-        var pointsByTask = new Dictionary<int, int>();
-        foreach (var result in results)
-        {
-            var submission = result.CheckRequest.Submission;
-            if (submission.TaskPointsCaptured) continue;
-            if (!pointsByTask.TryGetValue(submission.TaskId, out var points))
-            {
-                points = await workflow.TaskPointsForTask(submission.TaskId);
-                pointsByTask.Add(submission.TaskId, points);
-            }
-            submission.TaskPoints = points;
-            submission.TaskPointsCaptured = true;
-            result.PointsAwarded = result.IsCorrect ? points : 0;
-        }
-        if (pointsByTask.Count > 0) await db.SaveChangesAsync();
-    }
-
+    // Чтение возвращает сохранённые результаты как есть: без пересчёта, записи в БД и обращений к «Листку».
     [HttpGet]
     public async Task<IActionResult> List()
     {
-        var results = await db.CheckResults.Include(x => x.CheckRequest).ThenInclude(x => x.Submission)
+        var results = await db.CheckResults.AsNoTracking().Include(x => x.CheckRequest)
             .OrderByDescending(x => x.Id).ToListAsync();
-        await RepairLegacyPoints(results);
         return Ok(results.Select(View));
     }
 
     [HttpGet("{id:int}")]
     public async Task<IActionResult> Get(int id)
     {
-        var result = await db.CheckResults.Include(x => x.CheckRequest).ThenInclude(x => x.Submission)
+        var result = await db.CheckResults.AsNoTracking().Include(x => x.CheckRequest)
             .FirstOrDefaultAsync(x => x.Id == id);
-        if (result == null) return NotFound(new { error = "Результат не найден." });
-        await RepairLegacyPoints([result]);
-        return Ok(View(result));
+        return result == null ? NotFound(new { error = "Результат не найден." }) : Ok(View(result));
     }
+
+    // Явное восстановление баллов старых результатов (до сохранения стоимости задачи). Повторный вызов безопасен.
+    [HttpPost("legacy-points")]
+    public async Task<IActionResult> RepairLegacyPoints(RepairLegacyPointsRequest request)
+        => Ok(new { request.TaskId, request.Points, Repaired = await workflow.RepairLegacyPoints(request.TaskId, request.Points) });
 }

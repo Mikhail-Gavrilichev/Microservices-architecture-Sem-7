@@ -55,3 +55,6 @@ using (var scope = app.Services.CreateScope())
 }
 
 app.Run();
+
+// Точка входа для интеграционных тестов (WebApplicationFactory).
+public partial class Program;
