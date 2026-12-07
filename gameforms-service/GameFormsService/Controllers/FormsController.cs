@@ -1,5 +1,6 @@
 using GameFormsService.Data;
 using GameFormsService.Models;
+using GameFormsService.Security;
 using GameFormsService.Services;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.EntityFrameworkCore;
@@ -10,6 +11,7 @@ namespace GameFormsService.Controllers;
 [Route("api/forms")]
 public class FormsController(AppDbContext db, WorkflowService workflow) : ControllerBase
 {
+    [RequireOrganizerKey]
     [HttpPost]
     public async Task<IActionResult> Create(CreateFormRequest request)
     {
@@ -30,10 +32,11 @@ public class FormsController(AppDbContext db, WorkflowService workflow) : Contro
     }
 
     [HttpGet]
-    public async Task<IActionResult> List([FromQuery] int? formSetId)
+    public async Task<IActionResult> List([FromQuery] int? formSetId, [FromQuery] int[]? formSetIds)
     {
         var query = db.Forms.AsNoTracking().AsQueryable();
         if (formSetId.HasValue) query = query.Where(x => x.FormSetId == formSetId.Value);
+        else if (formSetIds is { Length: > 0 }) query = query.Where(x => formSetIds.Contains(x.FormSetId));
         return Ok(await query.OrderByDescending(x => x.Id)
             .Select(x => new { x.Id, x.FormSetId, x.TaskId, TaskTitle = x.Task.Title, x.Status, x.CreatedAt }).ToListAsync());
     }
@@ -46,6 +49,15 @@ public class FormsController(AppDbContext db, WorkflowService workflow) : Contro
         return form is null ? NotFound(new { error = "Форма не найдена." }) : Ok(form);
     }
 
+    [RequireOrganizerKey]
+    [HttpDelete("{id:int}")]
+    public async Task<IActionResult> Delete(int id)
+    {
+        await workflow.DeleteForm(id);
+        return NoContent();
+    }
+
+    [RequireOrganizerKey]
     [HttpPost("{id:int}/prepare")]
     public async Task<IActionResult> Prepare(int id)
     {
@@ -53,6 +65,7 @@ public class FormsController(AppDbContext db, WorkflowService workflow) : Contro
         return Ok(new { form.Id, form.FormSetId, form.TaskId, form.Status, form.CreatedAt });
     }
 
+    [RequireOrganizerKey]
     [HttpPost("{id:int}/print")]
     public async Task<IActionResult> Print(int id)
     {

@@ -79,6 +79,7 @@ public class SubmissionContractTests
             startInfo.ArgumentList.Add("--no-launch-profile");
         }
         startInfo.Environment["ConnectionStrings__Default"] = connectionString;
+        startInfo.Environment["OrganizerApiKey"] = TestApp.TestOrganizerApiKey;
         startInfo.Environment["ASPNETCORE_URLS"] = baseUrl;
         startInfo.Environment["ASPNETCORE_ENVIRONMENT"] = "Production";
 
@@ -100,6 +101,7 @@ public class SubmissionContractTests
         try
         {
             using var gfHttp = new HttpClient { BaseAddress = new Uri(gfBase) };
+            gfHttp.DefaultRequestHeaders.Add("X-Organizer-Key", TestApp.TestOrganizerApiKey);
             await WaitForHealth(gfHttp);
 
             // Готовим выданную форму в настоящем «Листке».
