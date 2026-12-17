@@ -20,6 +20,11 @@ public class WorkflowService(AppDbContext db)
     private Task<GameTask?> LockTask(int id) =>
         db.Tasks.FromSqlInterpolated($"SELECT * FROM \"Tasks\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync();
 
+    // Блокировка строки игры: редактирование правил и публикация сериализуются,
+    // поэтому правка не может пройти по устаревшему статусу Draft после публикации.
+    private Task<Game?> LockGame(int id) =>
+        db.Games.FromSqlInterpolated($"SELECT * FROM \"Games\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync();
+
     // Общая блокировка строки комплекта: проверка статуса и смена состава/статуса комплекта
     // (CreateForm, DeleteForm, PrepareSet, PrepareForm, PrintForm, PrintSet, IssueSet) выполняются последовательно.
     private Task<FormSet?> LockFormSet(int id) =>
@@ -36,20 +41,24 @@ public class WorkflowService(AppDbContext db)
 
     public async Task<Game> UpdateGameText(int id, string value, bool formRules)
     {
-        var game = await db.Games.FindAsync(id) ?? throw Missing("Игра");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var game = await LockGame(id) ?? throw Missing("Игра");
         if (game.Status != GameStatus.Draft) throw Conflict("Правила опубликованной игры менять нельзя.");
         if (formRules) game.FormRules = value.Trim(); else game.Rules = value.Trim();
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return game;
     }
 
     public async Task<Game> PublishGame(int id)
     {
-        var game = await db.Games.FindAsync(id) ?? throw Missing("Игра");
+        await using var transaction = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted);
+        var game = await LockGame(id) ?? throw Missing("Игра");
         if (string.IsNullOrWhiteSpace(game.Name)) throw Bad("Нельзя опубликовать игру без названия.");
         if (game.Status != GameStatus.Draft) throw Conflict("Игра уже опубликована.");
         game.Status = GameStatus.Published;
         await db.SaveChangesAsync();
+        await transaction.CommitAsync();
         return game;
     }
 

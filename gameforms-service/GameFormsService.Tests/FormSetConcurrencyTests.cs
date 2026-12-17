@@ -423,6 +423,65 @@ public class FormSetConcurrencyTests : IAsyncLifetime
         return (blocker, tx);
     }
 
+    private async Task<(NpgsqlConnection Connection, NpgsqlTransaction Tx)> HoldGameLock(int gameId)
+    {
+        var blocker = new NpgsqlConnection(connection);
+        await blocker.OpenAsync();
+        var tx = await blocker.BeginTransactionAsync();
+        await using var lockCmd = new NpgsqlCommand("SELECT 1 FROM \"Games\" WHERE \"Id\" = @id FOR UPDATE", blocker, tx);
+        lockCmd.Parameters.AddWithValue("id", gameId);
+        await lockCmd.ExecuteScalarAsync();
+        return (blocker, tx);
+    }
+
+    [Fact]
+    public async Task GameRulesEditAndPublish_AreSerializedByGameLock()
+    {
+        var game = await Post("/api/games", new { name = "Игра", description = "" });
+        var gameId = game.GetProperty("id").GetInt32();
+
+        var (blocker, tx) = await HoldGameLock(gameId);
+        var edit = http.PutAsJsonAsync($"/api/games/{gameId}/rules", new { value = "Новые правила" });
+        await WaitForLockWaiters(1);
+        var publish = http.PostAsJsonAsync($"/api/games/{gameId}/publish", new { });
+        await WaitForLockWaiters(2);
+        await tx.CommitAsync();
+        await blocker.DisposeAsync();
+
+        var editResponse = await edit;
+        var publishResponse = await publish;
+        Assert.Equal(HttpStatusCode.OK, publishResponse.StatusCode);
+        var state = await Get($"/api/games/{gameId}");
+        Assert.Equal("Published", state.GetProperty("status").GetString());
+        if (editResponse.StatusCode == HttpStatusCode.OK)
+            Assert.Equal("Новые правила", state.GetProperty("rules").GetString());
+        else
+        {
+            Assert.Equal(HttpStatusCode.Conflict, editResponse.StatusCode);
+            Assert.Equal("", state.GetProperty("rules").GetString());
+        }
+    }
+
+    [Fact]
+    public async Task ParallelPublishGame_OnlyOneSucceeds()
+    {
+        var game = await Post("/api/games", new { name = "Игра", description = "" });
+        var gameId = game.GetProperty("id").GetInt32();
+
+        var (blocker, tx) = await HoldGameLock(gameId);
+        var first = http.PostAsJsonAsync($"/api/games/{gameId}/publish", new { });
+        await WaitForLockWaiters(1);
+        var second = http.PostAsJsonAsync($"/api/games/{gameId}/publish", new { });
+        await WaitForLockWaiters(2);
+        await tx.CommitAsync();
+        await blocker.DisposeAsync();
+
+        var statuses = new[] { (await first).StatusCode, (await second).StatusCode };
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.OK));
+        Assert.Equal(1, statuses.Count(s => s == HttpStatusCode.Conflict));
+        Assert.Equal("Published", (await Get($"/api/games/{gameId}")).GetProperty("status").GetString());
+    }
+
     [Fact]
     public async Task ParallelPrintSet_OnlyOneSucceeds_AndSetStaysPrinted()
     {

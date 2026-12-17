@@ -110,6 +110,29 @@ public class AssignmentPolicyTests
         Assert.Equal(allowed && work == CheckStatus.Queued ? CheckStatus.Assigned : work, check.Status);
     }
 
+    // Регрессия P3.1: при свободных судьях обеих ролей передача старшему и обычная очередь
+    // назначаются за один проход диспетчера, каждая работа — судье своей роли.
+    [Fact]
+    public async Task Dispatcher_WithBothRolesFree_AssignsEscalatedAndQueuedTogether()
+    {
+        await using var app = await TestApp.CreateDatabase();
+        app.Start();
+        var regular = await app.AddJudge(JudgeRole.Judge, available: true);
+        var senior = await app.AddJudge(JudgeRole.SeniorJudge, available: true);
+        var escalated = await app.AddQueuedCheck(CheckStatus.Escalated, formId: 711);
+        var queued = await app.AddQueuedCheck(CheckStatus.Queued, formId: 712);
+
+        using (var scope = app.Services.CreateScope())
+            await scope.ServiceProvider.GetRequiredService<ICheckDispatcher>().Dispatch();
+
+        var escalatedCheck = await app.ReadCheck(escalated.Id);
+        var queuedCheck = await app.ReadCheck(queued.Id);
+        Assert.Equal(CheckStatus.Escalated, escalatedCheck.Status);
+        Assert.Equal(senior.Id, escalatedCheck.JudgeId);
+        Assert.Equal(CheckStatus.Assigned, queuedCheck.Status);
+        Assert.Equal(regular.Id, queuedCheck.JudgeId);
+    }
+
     // Регрессия P3.1: выборка с LIMIT по свободным судьям каждой роли не блокирует обычную очередь
     // из-за переданных старшему работ без свободных старших, и безопасно завершается при 0 свободных судей.
     [Fact]
