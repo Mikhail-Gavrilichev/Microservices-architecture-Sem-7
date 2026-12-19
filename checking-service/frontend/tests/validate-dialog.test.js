@@ -9,7 +9,10 @@ const fs = require('node:fs');
 const path = require('node:path');
 const vm = require('node:vm');
 
-const SOURCE = fs.readFileSync(path.join(__dirname, '..', 'app.js'), 'utf8');
+const frontendDir = path.join(__dirname, '..');
+const html = fs.readFileSync(path.join(frontendDir, 'index.html'), 'utf8');
+const SOURCE = Array.from(html.matchAll(/<script src="\/([^"]+\.js)" defer><\/script>/g),
+  match => fs.readFileSync(path.join(frontendDir, match[1]), 'utf8')).join('\n');
 
 class FakeElement {
   constructor(tag = 'div') {

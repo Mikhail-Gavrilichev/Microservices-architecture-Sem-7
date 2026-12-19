@@ -43,7 +43,11 @@ public class GamesController(AppDbContext db, WorkflowService workflow) : Contro
         var taskCount = await db.Tasks.CountAsync();
         var publishedTaskCount = await db.Tasks.CountAsync(task =>
             task.Status == GameFormsService.Models.TaskStatus.Published);
-        var items = await summaries.Skip((currentPage - 1) * currentPageSize).Take(currentPageSize).ToListAsync();
+        var offset = ((long)currentPage - 1) * currentPageSize;
+        // Pages past the end return an empty list with the requested page metadata.
+        var items = offset >= totalCount || offset > int.MaxValue
+            ? await summaries.Where(_ => false).ToListAsync()
+            : await summaries.Skip((int)offset).Take(currentPageSize).ToListAsync();
         return Ok(new
         {
             Items = items,
@@ -65,13 +69,16 @@ public class GamesController(AppDbContext db, WorkflowService workflow) : Contro
 
     [RequireOrganizerKey]
     [HttpPut("{id:int}/rules")]
-    public async Task<IActionResult> Rules(int id, TextRequest request) => Ok(await workflow.UpdateGameText(id, request.Value, false));
+    public async Task<IActionResult> Rules(int id, TextRequest request) =>
+        Ok(await workflow.UpdateGameText(id, request.Value, false, HttpContext.RequestAborted));
 
     [RequireOrganizerKey]
     [HttpPut("{id:int}/form-rules")]
-    public async Task<IActionResult> FormRules(int id, TextRequest request) => Ok(await workflow.UpdateGameText(id, request.Value, true));
+    public async Task<IActionResult> FormRules(int id, TextRequest request) =>
+        Ok(await workflow.UpdateGameText(id, request.Value, true, HttpContext.RequestAborted));
 
     [RequireOrganizerKey]
     [HttpPost("{id:int}/publish")]
-    public async Task<IActionResult> Publish(int id) => Ok(await workflow.PublishGame(id));
+    public async Task<IActionResult> Publish(int id) =>
+        Ok(await workflow.PublishGame(id, HttpContext.RequestAborted));
 }
