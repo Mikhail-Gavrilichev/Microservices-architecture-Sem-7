@@ -11,7 +11,7 @@ public partial class CheckingWorkflow
     {
         var submission = await db.Submissions.FindAsync(submissionId) ?? throw Missing("Решение");
         if (submission.Status != SubmissionStatus.AcceptedForChecking) throw Conflict("Проверка создаётся только после подтверждения фотографии.");
-        var existing = await db.CheckRequests.FirstOrDefaultAsync(c => c.SubmissionId == submissionId);
+        var existing = await db.CheckRequests.OrderByDescending(c => c.Id).FirstOrDefaultAsync(c => c.SubmissionId == submissionId);
         if (existing != null) return existing; // Идемпотентно: проверка уже создана при подтверждении фото.
 
         CheckRequest check;
@@ -193,6 +193,82 @@ public partial class CheckingWorkflow
         var filename = await db.CheckRequests.Where(c => c.Id == id).Select(c => c.Submission.PhotoPath).FirstOrDefaultAsync();
         if (filename == null) throw Missing("Фотография или проверка");
         return photos.Open(filename) ?? throw Missing("Фотография");
+    }
+
+    public async Task<PhotoFile> PhotoForHistory(int submissionId, string version)
+    {
+        var exists = await db.SubmissionPhotoVersions.AsNoTracking()
+            .AnyAsync(v => v.SubmissionId == submissionId && v.FileName == version);
+        if (!exists) throw Missing("Фотография");
+        return photos.Open(version) ?? throw Missing("Фотография");
+    }
+
+    private async Task<CheckRequest> RequeueCompleted(CheckRequest old, Submission submission, string comment)
+    {
+        var oldResult = await db.CheckResults.FirstOrDefaultAsync(r => r.CheckRequestId == old.Id);
+        if (oldResult != null) oldResult.IsSuperseded = true;
+        var attempt = await db.CheckRequests.Where(c => c.SubmissionId == old.SubmissionId)
+            .MaxAsync(c => (int?)c.Attempt) ?? old.Attempt;
+        var next = new CheckRequest
+        {
+            SubmissionId = old.SubmissionId,
+            Status = CheckStatus.Queued,
+            ModeratorComment = comment,
+            Attempt = Math.Max(old.Attempt, attempt) + 1
+        };
+        db.CheckRequests.Add(next);
+        submission.Status = SubmissionStatus.AcceptedForChecking;
+        await db.SaveChangesAsync();
+        return next;
+    }
+
+    public async Task<CheckRequest> Recheck(int id, string? moderatorComment)
+    {
+        if (string.IsNullOrWhiteSpace(moderatorComment))
+            throw Bad("Комментарий модератора обязателен для перепроверки.");
+        var comment = moderatorComment.Trim();
+        CheckRequest next;
+        await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted))
+        {
+            var check = await db.CheckRequests.FromSqlInterpolated(
+                $"SELECT * FROM \"CheckRequests\" WHERE \"Id\" = {id} FOR UPDATE").SingleOrDefaultAsync()
+                ?? throw Missing("Запрос на проверку");
+            if (check.Status != CheckStatus.Completed)
+                throw Conflict("Перепроверить можно только завершённую работу.");
+            if (await db.CheckRequests.AnyAsync(c => c.SubmissionId == check.SubmissionId && c.Id > check.Id))
+                throw Conflict("Для этой работы уже создана более новая проверка.");
+            var submission = await db.LockSubmission(check.SubmissionId) ?? throw Missing("Решение");
+            next = await RequeueCompleted(check, submission, comment);
+            await tx.CommitAsync();
+        }
+        await DispatchQuietly();
+        return next;
+    }
+
+    public async Task<(int TaskId, int Requeued, int[] CheckIds)> RecheckTask(int taskId, string? moderatorComment)
+    {
+        if (taskId < 1) throw Bad("Укажите задачу.");
+        if (string.IsNullOrWhiteSpace(moderatorComment))
+            throw Bad("Комментарий модератора обязателен для массовой перепроверки.");
+        var comment = moderatorComment.Trim();
+        var created = new List<int>();
+        await using (var tx = await db.Database.BeginTransactionAsync(IsolationLevel.ReadCommitted))
+        {
+            var submissions = await db.Submissions
+                .Where(s => s.TaskId == taskId && s.Status == SubmissionStatus.Completed)
+                .OrderBy(s => s.Id).ToListAsync();
+            foreach (var submission in submissions)
+            {
+                var latest = await db.CheckRequests.OrderByDescending(c => c.Id)
+                    .FirstOrDefaultAsync(c => c.SubmissionId == submission.Id);
+                if (latest == null || latest.Status != CheckStatus.Completed) continue;
+                var next = await RequeueCompleted(latest, submission, comment);
+                created.Add(next.Id);
+            }
+            await tx.CommitAsync();
+        }
+        if (created.Count > 0) await DispatchQuietly();
+        return (taskId, created.Count, created.ToArray());
     }
 
 }
