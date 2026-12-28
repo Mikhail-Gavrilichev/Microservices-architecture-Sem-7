@@ -14,8 +14,13 @@ public class BusinessException(int code, string message) : Exception(message)
 // Бизнес-логика проверки работ. Файлы, HTTP к сервису форм и очередь жюри вынесены
 // в IPhotoStorage, IGameFormsClient и ICheckDispatcher.
 public partial class CheckingWorkflow(AppDbContext db, IPhotoStorage photos, IGameFormsClient forms, ICheckDispatcher dispatcher,
-    ILogger<CheckingWorkflow> logger)
+    ILogger<CheckingWorkflow> logger, TimeProvider? timeProvider = null, AssignmentTiming? timing = null)
 {
+    // Серверные часы для сроков назначения/начала проверки. В тестах подменяется
+    // управляемый TimeProvider, чтобы не ждать реальные 10 минут.
+    private DateTime ClockNow() => (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+    private AssignmentTiming Timing => timing ?? AssignmentTiming.Default;
+
     private static BusinessException Bad(string message) => new(400, message);
     private static BusinessException Missing(string name) => new(404, $"{name} не найден(а).");
     private static BusinessException Conflict(string message) => new(409, message);
@@ -44,15 +49,29 @@ public partial class CheckingWorkflow(AppDbContext db, IPhotoStorage photos, IGa
     };
 
 
-    public static object JudgeView(CheckRequest c) => new
+    public object JudgeView(CheckRequest c)
     {
-        c.Id, c.SubmissionId, c.JudgeId, c.Status, c.CreatedAt, c.AssignedAt, c.CompletedAt,
-        c.ModeratorComment, c.Attempt,
-        c.Submission.GameName, c.Submission.GameId, c.Submission.FormId, c.Submission.TaskId,
-        c.Submission.TaskCondition, c.Submission.Answer, c.Submission.CorrectAnswer,
-        c.Submission.IsManual, c.Submission.ManualNote,
-        PhotoUrl = c.Submission.PhotoPath == null ? null : $"/api/checks/{c.Id}/photo"
-    };
+        // Действующий срок стадии отдаём, пока у работы есть назначение у судьи:
+        // для ещё не начатой проверки это дедлайн начала, для Accepted — дедлайн завершения.
+        // ServerNow берётся из тех же серверных часов (ClockNow), что и дедлайны:
+        // клиент по этой паре калибрует обратный отсчёт, а не доверяет только часам браузера.
+        // Для старых строк срок выводится из AssignedAt/AcceptedAt. AssignmentTimeoutMinutes —
+        // длительность стадии из серверной конфигурации: клиентский fallback берёт её оттуда,
+        // а не держит вторую копию константы.
+        var hasStageDeadline = AssignmentTiming.HasStageDeadline(c.Status, c.JudgeId);
+        return new
+        {
+            c.Id, c.SubmissionId, c.JudgeId, c.Status, c.CreatedAt, c.AssignedAt, c.AcceptedAt, c.CompletedAt,
+            c.ModeratorComment, c.Attempt, c.LastExpiredJudgeId,
+            StartDeadlineAt = hasStageDeadline ? Timing.EffectiveDeadline(c) : null,
+            ServerNow = ClockNow(),
+            AssignmentTimeoutMinutes = Timing.StartTimeout.TotalMinutes,
+            c.Submission.GameName, c.Submission.GameId, c.Submission.FormId, c.Submission.TaskId,
+            c.Submission.TaskCondition, c.Submission.Answer, c.Submission.CorrectAnswer,
+            c.Submission.IsManual, c.Submission.ManualNote,
+            PhotoUrl = c.Submission.PhotoPath == null ? null : $"/api/checks/{c.Id}/photo"
+        };
+    }
 
     public Task<IssuedForm[]> IssuedForms(int? id = null, string? teamId = null, int? gameId = null,
         int? taskId = null, CancellationToken cancellationToken = default) =>

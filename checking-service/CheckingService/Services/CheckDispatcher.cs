@@ -11,8 +11,11 @@ public interface ICheckDispatcher
     Task Dispatch();
 }
 
-public class CheckDispatcher(AppDbContext db) : ICheckDispatcher
+public class CheckDispatcher(AppDbContext db, TimeProvider? timeProvider = null, AssignmentTiming? timing = null) : ICheckDispatcher
 {
+    private AssignmentTiming Timing => timing ?? AssignmentTiming.Default;
+    private DateTime ClockNow() => (timeProvider ?? TimeProvider.System).GetUtcNow().UtcDateTime;
+
     public async Task Dispatch()
     {
         // Конкурирующие диспетчеры пересчитывают очередь после кратких уникальных/serialization conflicts
@@ -51,12 +54,12 @@ public class CheckDispatcher(AppDbContext db) : ICheckDispatcher
         var escalated = db.CheckRequests.AsNoTracking()
             .Where(c => c.Status == CheckStatus.Escalated && c.JudgeId == null)
             .OrderBy(c => c.CreatedAt).ThenBy(c => c.Id)
-            .Select(c => new { c.Id, c.Status, c.CreatedAt })
+            .Select(c => new { c.Id, c.Status, c.CreatedAt, c.LastExpiredJudgeId })
             .Take(freeSeniors);
         var queued = db.CheckRequests.AsNoTracking()
             .Where(c => c.Status == CheckStatus.Queued)
             .OrderBy(c => c.CreatedAt).ThenBy(c => c.Id)
-            .Select(c => new { c.Id, c.Status, c.CreatedAt })
+            .Select(c => new { c.Id, c.Status, c.CreatedAt, c.LastExpiredJudgeId })
             .Take(freeRegulars);
         var waitingQuery = freeSeniors == 0 ? queued : freeRegulars == 0 ? escalated
             : escalated.Concat(queued)
@@ -69,6 +72,11 @@ public class CheckDispatcher(AppDbContext db) : ICheckDispatcher
             var role = work.Status == CheckStatus.Escalated ? JudgeRole.SeniorJudge : JudgeRole.Judge;
             foreach (var candidate in judges.Where(j => j.Role == role && !busy.Contains(j.Id)))
             {
+                // Антипинг-понг: судья, по вине которого эта работа уже освобождалась по сроку,
+                // не получает её снова от диспетчера. Работа останется в очереди, пока её не
+                // возьмёт другой судья, организатор не назначит вручную или доступность
+                // прежнего судьи не включат снова (тогда исключение снимается в workflow).
+                if (work.LastExpiredJudgeId == candidate.Id) continue;
                 // Синхронизируем назначение и изменение доступности через короткую блокировку выбранного судьи.
                 var judge = await db.LockJudge(candidate.Id);
                 if (judge == null || !judge.IsAvailable || judge.Role != role)
@@ -83,13 +91,14 @@ public class CheckDispatcher(AppDbContext db) : ICheckDispatcher
                     continue;
                 }
 
-                var assignedAt = DateTime.UtcNow;
+                var assignedAt = ClockNow();
                 var affected = await db.CheckRequests.Where(c => c.Id == work.Id &&
                     ((work.Status == CheckStatus.Queued && c.Status == CheckStatus.Queued && c.JudgeId == null)
                      || (work.Status == CheckStatus.Escalated && c.Status == CheckStatus.Escalated && c.JudgeId == null)))
                     .ExecuteUpdateAsync(setters => setters
                         .SetProperty(c => c.JudgeId, judge.Id)
                         .SetProperty(c => c.AssignedAt, assignedAt)
+                        .SetProperty(c => c.StartDeadlineAt, assignedAt.Add(Timing.StartTimeout))
                         .SetProperty(c => c.Status, c => c.Status == CheckStatus.Queued ? CheckStatus.Assigned : c.Status));
                 if (affected == 1)
                 {
@@ -123,6 +132,11 @@ public class CheckDispatcher(AppDbContext db) : ICheckDispatcher
 /// если процесс остановился после commit или диспетчер исчерпал повторы, заявка остаётся в БД.
 /// Служба вызывает тот же диспетчер при старте процесса и затем периодически, без участия пользователя.
 /// Интервал — QueueRecoveryIntervalSeconds (по умолчанию 30 с).
+/// В каждом проходе после обычного диспетчера освобождаются просроченные назначения, по которым
+/// проверяющий не начал проверку (AssignmentExpiryService: дедлайн лежит в БД, поэтому это работает
+/// и после перезапуска), и диспетчер вызывается ещё раз, только если были освобождения, — вернувшиеся
+/// в очередь работы сразу распределяются в том же проходе. Первый проход выполняется при старте,
+/// поэтому просроченные до остановки работы обрабатываются без запроса.
 /// </summary>
 public class QueueRecoveryService(IServiceScopeFactory scopes, IConfiguration configuration, ILogger<QueueRecoveryService> logger)
     : BackgroundService
@@ -142,6 +156,26 @@ public class QueueRecoveryService(IServiceScopeFactory scopes, IConfiguration co
             {
                 // Заявки остаются в БД без изменений; следующий проход повторит назначение.
                 logger.LogError(ex, "Не удалось возобновить назначение очереди жюри.");
+            }
+            try
+            {
+                using var scope = scopes.CreateScope();
+                // Просроченные назначения возвращаем в очередь; если что-то освободилось,
+                // диспетчер в этом же проходе назначает работы свободным проверяющим
+                // (возможно, другому). При отсутствии освобождений второй вызов не нужен.
+                var released = await scope.ServiceProvider.GetRequiredService<IAssignmentExpiryService>()
+                    .ReleaseExpiredAssignments(stoppingToken);
+                if (released > 0)
+                {
+                    logger.LogInformation("Автоматически освобождено просроченных назначений: {Count}.", released);
+                    using var dispatchScope = scopes.CreateScope();
+                    await dispatchScope.ServiceProvider.GetRequiredService<ICheckDispatcher>().Dispatch();
+                }
+            }
+            catch (Exception ex) when (ex is not OperationCanceledException)
+            {
+                // Дедлайны остаются в БД; следующий проход повторит освобождение и назначение.
+                logger.LogError(ex, "Не удалось автоматически освободить просроченные назначения жюри.");
             }
             try
             {

@@ -1,6 +1,7 @@
 async function loadCheck() {
   const generation = state.sessionGeneration;
   const isCurrent = () => generation === state.sessionGeneration;
+  startAssignmentTicker();
   showView('check');
   state.myChecks = [];
   state.queue = [];
@@ -40,13 +41,228 @@ async function loadCheck() {
   renderCheck();
 }
 
+/* ------------------------------------------------------------------ *
+   Срок начала проверки (10 минут с момента назначения, серверный дедлайн).
+   Дедлайн приходит от backend (startDeadlineAt; для старых назначений сервер
+   выводит его из assignedAt + 10 минут), а обратный отсчёт калибруется по
+   serverNow из того же ответа, а не только по часам браузера. Браузерный
+   интервал лишь отображает оставшееся время и вовремя запрашивает у сервера
+   актуальное состояние — освобождение выполняет сервер, поэтому закрытие
+   вкладки или потеря сети на назначение не влияют.
+   ------------------------------------------------------------------ */
+// Fallback на случай ответов без assignmentTimeoutMinutes; длительность стадии
+// приходит с сервера (настройка AssignmentStartTimeoutMinutes) и хранится в item.
+const ASSIGNMENT_TIMEOUT_MS = 10 * 60 * 1000;
+const ASSIGNMENT_WARNING_MS = 2 * 60 * 1000; // предупреждаем за 2 минуты до освобождения
+const ASSIGNMENT_POLL_MS = 15 * 1000;        // периодическая сверка с сервером, пока экран открыт
+
+function assignmentDeadlineMs(item) {
+  if (!item || item.kind !== 'server') return null;
+  // Стадии со сроком: ожидание начала (Assigned; у старшего — назначенный Escalated)
+  // и ожидание завершения после accept (Accepted: принятая, но не завершённая работа
+  // тоже освобождается по истечении стадии, если её не продлили). Показ работы
+  // страницу не меняет; «началась проверка» — это уже Accepted.
+  const awaitingStart = item.status === 'Assigned'
+    || (item.status === 'Escalated' && item.judgeId != null);
+  const acceptedStage = item.status === 'Accepted';
+  if (!awaitingStart && !acceptedStage) return null;
+  const deadline = item.startDeadlineAt ? Date.parse(item.startDeadlineAt) : NaN;
+  if (Number.isFinite(deadline)) return deadline;
+  const stageStart = Date.parse(item.acceptedAt || item.assignedAt || '');
+  const timeoutMs = Number(item.assignmentTimeoutMinutes) > 0
+    ? item.assignmentTimeoutMinutes * 60 * 1000
+    : ASSIGNMENT_TIMEOUT_MS;
+  return Number.isFinite(stageStart) ? stageStart + timeoutMs : null;
+}
+
+function assignmentRemainingMs(item, nowMs = Date.now()) {
+  const deadline = assignmentDeadlineMs(item);
+  if (deadline == null) return null;
+  const offset = Number.isFinite(item.clockOffsetMs) ? item.clockOffsetMs : 0;
+  return deadline - (nowMs + offset);
+}
+
+function assignmentPeriodKey(item) {
+  return `${item.id}:${item.startDeadlineAt || item.assignedAt || ''}`;
+}
+
+function formatAssignmentRemaining(ms) {
+  const totalSeconds = Math.max(0, Math.ceil(ms / 1000));
+  return `${Math.floor(totalSeconds / 60)}:${String(totalSeconds % 60).padStart(2, '0')}`;
+}
+
+/* Обновляет отсчёт и предупреждение для текущей работы. По истечении срока один раз
+   запрашивает серверное состояние: освобождённая работа исчезает из активного списка,
+   а не остаётся на экране по локальному таймеру. */
+function updateAssignmentTimer(item = state.pool[state.idx], nowMs = Date.now()) {
+  const timerEl = $('#assignmentTimer');
+  const warningEl = $('#assignmentWarning');
+  const warningText = $('#assignmentWarningText');
+  const extendBtn = $('#extendAssignmentBtn');
+  if (!timerEl || !warningEl) return null;
+  const remaining = item ? assignmentRemainingMs(item, nowMs) : null;
+  const showTimer = remaining != null && !state.decisions[item.key];
+  timerEl.hidden = !showTimer;
+  const acceptedStage = Boolean(item && item.status === 'Accepted');
+  if (showTimer) {
+    timerEl.textContent = remaining > 0
+      ? (acceptedStage
+        ? `До автоматического снятия принятой работы осталось: ${formatAssignmentRemaining(remaining)}`
+        : `До автоматического снятия работы осталось: ${formatAssignmentRemaining(remaining)}`)
+      : (acceptedStage
+        ? 'Срок завершения проверки истёк — обновляем ваш список работ…'
+        : 'Срок начала проверки истёк — обновляем ваш список работ…');
+  }
+  const inWarning = showTimer && remaining > 0 && remaining <= ASSIGNMENT_WARNING_MS;
+  warningEl.hidden = !inWarning;
+  if (warningText) {
+    warningText.textContent = inWarning
+      ? (acceptedStage
+        ? `Принятая работа будет автоматически снята через ${formatAssignmentRemaining(remaining)}, если вы не завершите проверку и не продлите время.`
+        : `Работа будет автоматически снята через ${formatAssignmentRemaining(remaining)}, если вы не приступили к проверке и не продлили время.`)
+      : '';
+  }
+  if (extendBtn) {
+    extendBtn.disabled = !inWarning
+      || Boolean(state.assignmentExtendInFlight && item
+        && state.assignmentExtendInFlight[assignmentPeriodKey(item)]);
+  }
+  if (!showTimer) return remaining;
+  if (remaining <= 0) {
+    refreshAssignmentWork(item);
+    return remaining;
+  }
+  if (inWarning) {
+    // Предупреждение-toast — один раз на каждый период ожидания (ключ включает дедлайн:
+    // после продления придёт новое предупреждение перед концом продлённого срока).
+    if (!state.assignmentWarned) state.assignmentWarned = {};
+    const key = assignmentPeriodKey(item);
+    if (!state.assignmentWarned[key]) {
+      state.assignmentWarned[key] = true;
+      toast(acceptedStage
+        ? `Принятая работа будет автоматически снята через ${formatAssignmentRemaining(remaining)}. Нажмите «Продлить время», чтобы продолжить завершение проверки.`
+        : `Работа будет автоматически снята через ${formatAssignmentRemaining(remaining)}. Нажмите «Продлить время», если не приступили к проверке.`);
+    }
+  }
+  return remaining;
+}
+
+async function refreshAssignmentWork(item) {
+  if (!item || item.kind !== 'server' || !state.judgeId) return;
+  if (!state.assignmentRefreshInFlight) state.assignmentRefreshInFlight = {};
+  const key = assignmentPeriodKey(item) + '|expired';
+  if (state.assignmentRefreshInFlight[key]) return;
+  const lastAttempt = state.assignmentRefreshInFlight[key + '|at'] || 0;
+  if (Date.now() - lastAttempt < 5000) return; // не долбим недоступный сервер каждые 500 мс
+  state.assignmentRefreshInFlight[key] = true;
+  state.assignmentRefreshInFlight[key + '|at'] = Date.now();
+  const generation = state.sessionGeneration;
+  const removedKey = item.key;
+  try {
+    await fetchServerWork();
+    if (generation !== state.sessionGeneration) return;
+    if (!state.allPool.some((it) => it.key === removedKey)) {
+      toast('Срок начала проверки истёк: работа снята с вас и возвращена в очередь.', true);
+    }
+    renderCheck();
+  } catch { /* периодический опрос повторит синхронизацию позже */ }
+  finally { delete state.assignmentRefreshInFlight[key]; }
+}
+
+/* Периодическая авторитетная сверка: работу могли уже снять/переназначить на сервере
+   раньше локального дедлайна, либо после освобождения диспетчер мог назначить новую. */
+async function pollServerWorkIfNeeded(nowMs = Date.now(), force = false) {
+  if (!state.judgeId || !state.user) return;
+  if (!force && nowMs - (state.lastServerWorkAt || 0) < ASSIGNMENT_POLL_MS) return;
+  state.lastServerWorkAt = nowMs;
+  const generation = state.sessionGeneration;
+  const currentKey = state.pool[state.idx] && state.pool[state.idx].key;
+  try {
+    await fetchServerWork();
+    if (generation !== state.sessionGeneration) return;
+    if (currentKey && !state.allPool.some((it) => it.key === currentKey)) {
+      toast('Активная работа изменилась на сервере и удалена из вашего списка.', true);
+    }
+    renderCheck();
+  } catch { /* следующий tick повторит опрос не раньше чем через ASSIGNMENT_POLL_MS */ }
+}
+
+async function assignmentTickerTick() {
+  if (!state.user || (state.user.role !== 'judge' && state.user.role !== 'senior')) {
+    updateAssignmentTimer(null);
+    return;
+  }
+  updateAssignmentTimer();
+  await pollServerWorkIfNeeded();
+}
+
+function startAssignmentTicker() {
+  if (state.assignmentTimerId != null || typeof setInterval !== 'function') return;
+  if (!state.lastServerWorkAt) state.lastServerWorkAt = Date.now();
+  state.assignmentTimerId = setInterval(assignmentTickerTick, 500);
+  // Вкладку могли свернуть/компьютер усыпить: по возвращении сразу сверяемся с сервером.
+  if (!state.assignmentVisibilityBound && typeof document !== 'undefined'
+    && typeof document.addEventListener === 'function') {
+    state.assignmentVisibilityBound = true;
+    document.addEventListener('visibilitychange', () => {
+      if (!document.hidden) {
+        updateAssignmentTimer();
+        pollServerWorkIfNeeded(Date.now(), true).catch(() => {});
+      }
+    });
+  }
+}
+
+/* Продление срока начала проверки на 10 минут от серверного времени.
+   Только действующий проверяющий этой работы; повторное нажатие блокируется до ответа,
+   а запоздавший ответ не применяется к чужой сессии. */
+async function extendAssignmentTime() {
+  const item = state.pool[state.idx];
+  if (!item || item.kind !== 'server' || !state.judgeId || state.decisions[item.key]) return;
+  if (assignmentDeadlineMs(item) == null) return;
+  if (!state.assignmentExtendInFlight) state.assignmentExtendInFlight = {};
+  const periodKey = assignmentPeriodKey(item);
+  if (state.assignmentExtendInFlight[periodKey]) return;
+  state.assignmentExtendInFlight[periodKey] = true;
+  const generation = state.sessionGeneration;
+  const button = $('#extendAssignmentBtn');
+  if (button) button.disabled = true;
+  try {
+    const updated = await api(`/checks/${item.id}/extend`, 'POST', { judgeId: state.judgeId });
+    if (generation !== state.sessionGeneration) return;
+    // Опрос, начавшийся до продления, мог принести прежний дедлайн позже этого ответа:
+    // увеличиваем seq, чтобы такой ответ был отброшен как устаревший.
+    state.serverWorkSeq = (state.serverWorkSeq || 0) + 1;
+    state.lastServerWorkAt = Date.now();
+    const mineAt = state.myChecks.findIndex((c) => c.id === item.id);
+    if (mineAt >= 0) state.myChecks[mineAt] = updated;
+    const current = (state.allPool || []).find((it) => it.key === item.key);
+    if (current && (updated.judgeId == null || updated.judgeId === state.judgeId)) {
+      Object.assign(current, checkToItem(updated));
+    }
+    toast('Время продлено ещё на 10 минут.');
+  } catch (error) {
+    if (generation !== state.sessionGeneration) return;
+    toast(error.message, true);
+    // Например, сервер уже освободил работу: приводим список к серверному состоянию.
+    try { await fetchServerWork(); } catch { /* renderCheck ниже покажет локальное состояние */ }
+  } finally {
+    delete state.assignmentExtendInFlight[periodKey];
+    if (generation === state.sessionGeneration) renderCheck();
+  }
+}
+
 /* Обе роли получают только собственные назначения. */
 async function fetchServerWork() {
   if (!state.judgeId) return 0;
   const generation = state.sessionGeneration;
+  const seq = (state.serverWorkSeq = (state.serverWorkSeq || 0) + 1);
   const checks = await api(`/judges/${state.judgeId}/checks`);
-  if (generation !== state.sessionGeneration) return 0;
+  // Устаревший ответ (позже начался другой запрос или было продление) не применяется:
+  // иначе он мог бы воскресить уже освобождённую работу в активном списке.
+  if (generation !== state.sessionGeneration || seq !== state.serverWorkSeq) return 0;
   state.myChecks = checks.filter((c) => c.status !== 'Completed' && c.status !== 'Declined');
+  state.lastServerWorkAt = Date.now();
   state.queue = [];
   // Назначение выполняет backend; свободная очередь доступна организатору.
   // Ответ сервера об активном пуле authoritative: снятые работы исчезают из списка.
@@ -67,6 +283,18 @@ function checkToItem(check) {
     correctAnswer: check.correctAnswer,
     photoUrl: check.photoUrl,
     status: check.status,
+    judgeId: check.judgeId != null ? check.judgeId : null,
+    assignedAt: check.assignedAt || null,
+    acceptedAt: check.acceptedAt || null,
+    startDeadlineAt: check.startDeadlineAt || null,
+    assignmentTimeoutMinutes: check.assignmentTimeoutMinutes != null ? Number(check.assignmentTimeoutMinutes) : null,
+    serverNow: check.serverNow || null,
+    // Сдвиг клиентских часов относительно серверных на момент этого ответа:
+    // обратный отсчёт остаётся верным даже при расхождении времени браузера и сервера.
+    clockOffsetMs: (() => {
+      const serverNowMs = check.serverNow ? Date.parse(check.serverNow) : NaN;
+      return Number.isFinite(serverNowMs) ? serverNowMs - Date.now() : 0;
+    })(),
     attempt: check.attempt,
     moderatorComment: check.moderatorComment || '',
     manualNote: check.manualNote || '',
@@ -193,6 +421,7 @@ function renderCheck() {
   $('#doneView').hidden = !showDone;
   if (showDone) {
     $('#conditionReminder').textContent = '';
+    updateAssignmentTimer(null);
     renderDone(total, decided);
     return;
   }
@@ -211,7 +440,10 @@ function renderCheck() {
   $('#moderatorComment').textContent = notes.join(' · ');
   $('#okBtn').disabled = Boolean(decision);
   $('#noBtn').disabled = Boolean(decision);
-  $('#escalateBtn').hidden = !(item.kind === 'server' && item.status === 'Assigned' && !decision && state.judgeId);
+  // Передать работу можно и до начала (Assigned), и застряв после accept до complete (Accepted).
+  $('#escalateBtn').hidden = !(item.kind === 'server'
+    && (item.status === 'Assigned' || item.status === 'Accepted') && !decision && state.judgeId);
+  updateAssignmentTimer(item);
   renderPhoto(item);
 }
 
@@ -323,6 +555,9 @@ async function decide(isCorrect) {
     advance();
   } catch (error) {
     toast(error.message, true);
+    // Могла проиграть гонку освобождению/переназначению: синхронизируемся с сервером,
+    // чтобы снятая работа не осталась на экране.
+    if (state.judgeId) { try { await fetchServerWork(); } catch { /* показываем прежнее состояние */ } }
     renderCheck();
   }
 }
@@ -333,8 +568,12 @@ async function completeOnServer(item, isCorrect) {
   const check = item.check;
   const status = check.status;
   if (status === 'Assigned' || status === 'Escalated') {
-    await api(`/checks/${check.id}/accept`, 'POST', { judgeId: state.judgeId });
+    const accepted = await api(`/checks/${check.id}/accept`, 'POST', { judgeId: state.judgeId });
     check.status = item.status = 'Accepted';
+    // Началась стадия завершения: серверный дедлайн теперь про complete (если complete
+    // ниже не дойдёт, работа освободится по истечении стадии, а не повиснет навсегда).
+    item.startDeadlineAt = accepted && accepted.startDeadlineAt ? accepted.startDeadlineAt : null;
+    item.acceptedAt = accepted && accepted.acceptedAt ? accepted.acceptedAt : null;
   }
   await api(`/checks/${check.id}/complete`, 'POST', {
     judgeId: state.judgeId,
@@ -368,7 +607,8 @@ async function advance(from = state.idx) {
 
 async function passToSenior() {
   const item = state.pool[state.idx];
-  if (!item || item.kind !== 'server' || item.status !== 'Assigned' || !state.judgeId) return;
+  if (!item || item.kind !== 'server'
+    || (item.status !== 'Assigned' && item.status !== 'Accepted') || !state.judgeId) return;
   try {
     await api(`/checks/${item.id}/decline`, 'POST', { judgeId: state.judgeId });
     const at = state.pool.findIndex((it) => it.key === item.key);
@@ -380,6 +620,8 @@ async function passToSenior() {
     await advance(state.idx);
   } catch (error) {
     toast(error.message, true);
+    if (state.judgeId) { try { await fetchServerWork(); } catch { /* показываем прежнее состояние */ } }
+    renderCheck();
   }
 }
 
